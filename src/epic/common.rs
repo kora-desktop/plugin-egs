@@ -10,7 +10,7 @@ use crate::epic::models::DownloadSizeType;
 use crate::plugin::errors::PluginError;
 use crate::types::results::ResultWithError;
 use crate::utils::{
-    child::{command_with_callback, command_with_callback_json},
+    child::{command_with_callback, command_with_callback_json, Output},
     system::is_program_in_path,
 };
 
@@ -79,7 +79,19 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    command_with_callback(cmd, args, check_invalid_legendary_response).await
+    command_with_callback(cmd, args, check_invalid_legendary_response, Output::Logged).await
+}
+
+/// Like `execute_legendary_handle_auth_raw`, for commands whose output holds tokens or session data
+pub async fn execute_legendary_handle_auth_secret<I, S>(
+    cmd: String,
+    args: I,
+) -> ResultWithError<(String, String)>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    command_with_callback(cmd, args, check_invalid_legendary_response, Output::Secret).await
 }
 
 /// Executes the legendary command and handles case where process hangs with no auth
@@ -89,7 +101,9 @@ where
     S: AsRef<OsStr>,
     R: DeserializeOwned,
 {
-    match command_with_callback_json(cmd, args, check_invalid_legendary_response).await {
+    match command_with_callback_json(cmd, args, check_invalid_legendary_response, Output::Logged)
+        .await
+    {
         Ok(res) => Ok(res),
         Err(err) => Err(err),
     }

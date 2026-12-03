@@ -119,19 +119,28 @@ where
     ))
 }
 
+/// Whether a child's stdout and stderr lines may be written to the log
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Logged,
+    /// The output holds tokens or session data: log only the exit status and byte counts
+    Secret,
+}
+
 /// Generic function to run a new command with some arguments and returns a parsed JSON response
 /// Accepts a callback parameter that is called on every line received from the process, and if an error is returned, the process will terminate
 pub async fn command_with_callback_json<I, S, R>(
     cmd: String,
     args: I,
     callback: fn(&str) -> Result<(), PluginError>,
+    log_output: Output,
 ) -> ResultWithError<R>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
     R: DeserializeOwned,
 {
-    let (output, _) = command_with_callback(cmd, args, callback).await?;
+    let (output, _) = command_with_callback(cmd, args, callback, log_output).await?;
     deserialize_json::<R>(output)
 }
 
@@ -141,6 +150,7 @@ pub async fn command_with_callback<I, S>(
     cmd: String,
     args: I,
     callback: fn(&str) -> Result<(), PluginError>,
+    log_output: Output,
 ) -> ResultWithError<(String, String)>
 where
     I: IntoIterator<Item = S>,
@@ -168,7 +178,9 @@ where
         while let Ok(Some(line)) = stderr_lines.next_line().await {
             let line = line.as_str();
 
-            log::debug!("{} stderr: {}", cmd_clone, line);
+            if log_output == Output::Logged {
+                log::debug!("{} stderr: {}", cmd_clone, line);
+            }
             *err_output_clone.lock() += line;
 
             if let Err(err) = callback(line) {
@@ -185,7 +197,9 @@ where
 
     let mut stdout_lines = stdout.lines();
     while let Ok(Some(line)) = stdout_lines.next_line().await {
-        log::debug!("{} stdout: {}", cmd, line.substring(0, 10000));
+        if log_output == Output::Logged {
+            log::debug!("{} stdout: {}", cmd, line.substring(0, 10000));
+        }
 
         output += "\n";
         output += line.as_str();
@@ -199,13 +213,22 @@ where
         }
     }
 
-    child.wait().await?;
+    let status = child.wait().await?;
 
     if let Ok(Some(Some(err))) = tokio::time::timeout(Duration::from_secs(5), rc.recv()).await {
         return Err(err.into());
     }
 
     let err_output = err_output.lock();
+    if log_output == Output::Secret {
+        log::debug!(
+            "{} exited with {}, stdout: {} bytes, stderr: {} bytes (not logged)",
+            cmd,
+            status,
+            output.trim().len(),
+            err_output.trim().len()
+        );
+    }
 
     Ok((output.trim().to_owned(), err_output.trim().to_owned()))
 }
@@ -319,4 +342,60 @@ pub fn stream_process_output(
     });
 
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::test_support::{capture_logs, fake_program, logged};
+
+    fn accept(_: &str) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    async fn run(token: &str, log_output: Output) -> (String, String) {
+        let program = fake_program(
+            "legendary",
+            &format!("echo '{token}'\necho 'stderr-{token}' >&2"),
+        );
+        let result = command_with_callback(
+            program.to_string_lossy().into_owned(),
+            ["get-token", "--bearer"],
+            accept,
+            log_output,
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(program.parent().unwrap()).unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn secret_output_reaches_the_caller_but_not_the_log() {
+        capture_logs();
+        let token = "fake-secret-token-for-tests-1";
+        let (stdout, stderr) = run(token, Output::Secret).await;
+
+        assert_eq!(stdout, token);
+        assert_eq!(stderr, format!("stderr-{token}"));
+        let logs = logged();
+        assert!(!logs.contains(token), "token logged:\n{logs}");
+        assert!(logs.contains(&format!(
+            "exited with exit status: 0, stdout: {} bytes, stderr: {} bytes (not logged)",
+            token.len(),
+            token.len() + "stderr-".len()
+        )));
+    }
+
+    #[tokio::test]
+    async fn logged_output_is_logged() {
+        capture_logs();
+        let token = "fake-public-output-for-tests-2";
+        let (stdout, _) = run(token, Output::Logged).await;
+
+        assert_eq!(stdout, token);
+        let logs = logged();
+        assert!(logs.contains(&format!("stdout: {token}")));
+        assert!(logs.contains(&format!("stderr: stderr-{token}")));
+    }
 }

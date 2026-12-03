@@ -1,6 +1,6 @@
 //! This is the legendary module responsible for common functionality within legendary, such as getting status and authentication
 use super::{
-    common::execute_legendary_handle_auth_raw,
+    common::{execute_legendary_handle_auth_raw, execute_legendary_handle_auth_secret},
     config::LegendaryConfig,
     models::{
         LegendaryEula, LegendaryGameManifestPrerequisites, LegendaryLaunchParams,
@@ -142,7 +142,7 @@ impl Legendary {
             return Err(PluginError::AuthenticationError.into());
         };
 
-        let (_, res) = execute_legendary_handle_auth_raw(
+        let (_, res) = execute_legendary_handle_auth_secret(
             self.config.legendary_command.clone(),
             ["auth", "--code", code.as_str()],
         )
@@ -668,7 +668,7 @@ impl Legendary {
     }
 
     pub async fn verify_auth(&self) -> EmptyResult {
-        execute_legendary_handle_auth_raw(
+        execute_legendary_handle_auth_secret(
             self.config.legendary_command.clone(),
             ["get-token", "--bearer"],
         )
@@ -1063,5 +1063,58 @@ mod cloud_completion_tests {
     async fn explicit_download_emits_confirmed_download_completion() {
         run_fixture_for_operation("Nothing to download", 0, true, CloudSyncOperation::Download)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod secret_output_tests {
+    use super::*;
+    use crate::utils::test_support::{capture_logs, fake_program, logged};
+
+    // Prints fake secrets only for the calls that return them in real legendary.
+    const FAKE_LEGENDARY: &str = r#"case "$1 $2" in
+"get-token --bearer") echo 'fake-bearer-token-for-tests' ;;
+"auth --code") echo 'fake-session-for-tests'; echo '[cli] INFO: Successfully logged in as "fake-user"' >&2 ;;
+esac"#;
+
+    fn legendary() -> (Legendary, PathBuf) {
+        let program = fake_program("legendary", FAKE_LEGENDARY);
+        let legendary = Legendary::new(Some(LegendaryConfig {
+            legendary_command: program.to_string_lossy().into_owned(),
+        }));
+        (legendary, program)
+    }
+
+    #[tokio::test]
+    async fn verify_auth_keeps_the_token_out_of_the_log() {
+        capture_logs();
+        let (legendary, program) = legendary();
+
+        legendary.verify_auth().await.unwrap();
+
+        let logs = logged();
+        assert!(!logs.contains("fake-bearer-token-for-tests"), "{logs}");
+        assert!(logs.contains("exited with exit status: 0"), "{logs}");
+        std::fs::remove_dir_all(program.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn auth_keeps_the_session_out_of_the_log() {
+        capture_logs();
+        let (legendary, program) = legendary();
+
+        legendary
+            .auth(Some("fake-authorization-code".into()))
+            .await
+            .unwrap();
+
+        let logs = logged();
+        assert!(!logs.contains("fake-session-for-tests"), "{logs}");
+        assert!(!logs.contains("fake-authorization-code"), "{logs}");
+        assert!(
+            logs.contains("Authorized legendary for username:fake-user"),
+            "{logs}"
+        );
+        std::fs::remove_dir_all(program.parent().unwrap()).unwrap();
     }
 }
