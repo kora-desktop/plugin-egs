@@ -15,8 +15,14 @@ impl PortalFlow {
     /// more advanced JSON object. It is up to the plugin on how
     /// the payload will look like
     async fn login(&mut self, url: String, _extra: String) -> fdo::Result<()> {
-        log::info!("Logging in with :{}", &url);
         let parsed = url::Url::parse(&url).map_err(|err| fdo::Error::Failed(err.to_string()))?;
+        // Not the query: it carries the authorization code.
+        log::info!(
+            "Logging in with {}://{}{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or_default(),
+            parsed.path()
+        );
         let code = parsed
             .query_pairs()
             .find(|(key, _)| key == "code")
