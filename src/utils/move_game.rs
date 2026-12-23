@@ -76,12 +76,9 @@ pub fn copy_folder_with_progress(
 ) -> Pin<Box<impl Stream<Item = U8Result>>> {
     log::info!("Copying folder from: {from:?} to: {to:?}");
     let staging = beside(to, "new");
-    let (from, to) = (from.to_owned(), to.to_owned());
+    let from = from.to_owned();
 
     Box::pin(stream! {
-        if let Err(err) = handle_leftovers(&to).await {
-            log::error!("Could not look at what earlier moves left of {to:?}: {err}");
-        }
         let mut copying = Box::pin(copy_into(from, staging.clone(), cancellation));
         while let Some(progress) = copying.next().await {
             if progress.is_err() {
@@ -93,8 +90,15 @@ pub fn copy_folder_with_progress(
 }
 
 /// If a crash came between the two renames of `put_in_place`, what was there before gets its name
-/// back. Logs what else earlier moves left beside `game`.
-async fn handle_leftovers(game: &Path) -> IoResult<()> {
+/// back. Logs what else earlier moves left beside `game`. For before `check_destination`, while no
+/// other move goes there.
+pub async fn handle_leftovers(game: &Path) {
+    if let Err(err) = try_handle_leftovers(game).await {
+        log::error!("Could not look at what earlier moves left of {game:?}: {err}");
+    }
+}
+
+async fn try_handle_leftovers(game: &Path) -> IoResult<()> {
     let name = game.file_name().unwrap_or_default().to_string_lossy();
     let Ok(mut entries) = fs::read_dir(game.with_file_name("")).await else {
         return Ok(());
@@ -136,7 +140,10 @@ fn copy_into(
         if fs::symlink_metadata(&staging).await.is_ok() {
             fs::remove_dir_all(&staging).await?;
         }
-        fs::create_dir_all(&staging).await?;
+        if let Err(err) = fs::create_dir_all(&staging).await {
+            check_space(&err.to_string())?;
+            Err(err)?;
+        }
 
         // Du+w: files in a read-only folder of the copy could not be removed again
         let mut command = Command::new("rsync")
@@ -264,8 +271,7 @@ pub async fn remove_replaced(old: &Path, replaced: Option<PathBuf>, to: &Path) {
         log::error!("Keeping {old:?}: {err}");
     }
     if let Some(replaced) = replaced {
-        // --update: older files than those of the new copy don't count
-        if let Err(err) = remove_if_in(to, &replaced, &["--update"]).await {
+        if let Err(err) = remove_if_in(to, &replaced, &[NOT_LAUNCHER_FILES]).await {
             log::error!("Keeping {replaced:?}: {err}");
         }
     }
@@ -495,15 +501,18 @@ rsync error: error in file IO (code 11) at receiver.c(644) [receiver=3.5.0]"#;
         let error = check_space(full).unwrap_err();
         let error = error.downcast_ref::<PluginError>();
         assert!(matches!(error, Some(PluginError::NotEnoughSpace)));
+        let no_folder = Error::from_raw_os_error(libc::ENOSPC).to_string();
+        assert!(check_space(&no_folder).is_err());
         assert!(check_space("rsync: Permission denied (13)").is_ok());
     }
 
     #[tokio::test]
     async fn only_what_the_new_copy_has_is_removed() {
         for (file, days, kept) in [
-            ("saves/slot1.dat", 0, false),
+            ("saves/slot1.dat", 0, true),
             ("saves/slot1.dat", 2, true),
             ("notes.txt", 0, true),
+            (".egstore/1.mancpn", 0, false),
         ] {
             let (_dir, from, to) = game();
             write(&to.join(file), "another file", days);
@@ -558,17 +567,15 @@ rsync error: error in file IO (code 11) at receiver.c(644) [receiver=3.5.0]"#;
     #[tokio::test]
     async fn what_a_crash_left_set_aside_comes_back_only_if_it_is_clear() {
         for leftovers in [1, 2] {
-            let (_dir, from, to) = game();
+            let (_dir, _from, to) = game();
             for i in 0..leftovers {
                 let replaced = beside(&to, &format!("replaced-{i}"));
                 write(&replaced.join("notes.txt"), "not ours", 1);
             }
             let other = beside(&to.with_file_name("Other-Game"), "replaced-5");
             write(&other.join("notes.txt"), "another game", 1);
-            let cancellation = CancellationToken::new();
-            cancellation.cancel();
 
-            assert!(copy(&from, &to, cancellation).await.is_err());
+            handle_leftovers(&to).await;
 
             assert_eq!(to.join("notes.txt").exists(), leftovers == 1);
             assert!(other.exists());

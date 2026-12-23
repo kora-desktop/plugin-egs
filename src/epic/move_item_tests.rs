@@ -20,7 +20,9 @@ list-installed) case "$*" in *--check-updates*) [ ! -e "$dir/offline" ] ||
   other=$(cat "$dir/other" 2>/dev/null)
   printf '[%s%s]' "$(sed "s|PATH|$(cat "$dir/path")|" "$dir/game.json")" \
     "${other:+,$(sed "s|PATH|$other|; s|game-1|game-2|" "$dir/game.json")}" ;;
-move) if [ -e "$dir/fails" ]; then echo "[cli] ERROR: no space left" >&2; exit 1; fi
+move) [ ! -e "$dir/saves-the-old-folder" ] ||
+        { rm "$dir/saves-the-old-folder"; cp -a "$(cat "$dir/path")" "$dir/as-it-was"; }
+      if [ -e "$dir/fails" ]; then echo "[cli] ERROR: no space left" >&2; exit 1; fi
       printf '%s/Game' "$3" > "$dir/path"
       [ ! -e "$dir/goes-offline" ] || mv "$dir/goes-offline" "$dir/offline"
       [ ! -e "$dir/syncs" ] || echo "written for the new folder" > "$3/Game/.egstore/1.mancpn" ;;
@@ -52,11 +54,15 @@ fn assert_game_in(folder: &Path) {
 /// A folder with the names of the game's files, but older and with other contents.
 fn write_own_folder(folder: &Path) {
     for file in ["game.bin", "saves/slot1.dat"] {
-        write(&folder.join(file), "my own");
-        let file = std::fs::File::options().write(true).open(folder.join(file));
-        let written = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
-        file.unwrap().set_modified(written).unwrap();
+        write_older(&folder.join(file), "my own");
     }
+}
+
+fn write_older(path: &Path, content: &str) {
+    write(path, content);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let written = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    file.set_modified(written).unwrap();
 }
 
 fn assert_own_folder(folder: &Path) {
@@ -329,7 +335,8 @@ async fn a_second_move_is_refused() {
     let (first, second) = tokio::join!(test.move_to(&test.base), test.move_to(&third));
 
     assert!(first.is_ok());
-    assert!(second.is_err());
+    let second = second.unwrap_err();
+    assert!(second.starts_with("inc.kora.Error.DownloadInProgress"));
     assert_game_in(&test.to);
     assert!(!third.exists());
 }
@@ -416,4 +423,44 @@ async fn a_folder_of_the_person_that_arrives_during_the_copy_is_left_alone() {
     assert!(test.to.join("other.bin").exists());
     assert_eq!(entries(&test.to), 1);
     assert_eq!(entries(&test.base), 1);
+}
+
+#[tokio::test]
+async fn another_copy_of_the_game_with_an_older_save_is_kept() {
+    let _one = MOVES.lock().await;
+    let test = setup().await;
+    // The same game, played on another computer
+    let mark = r#"{"AppName": "game-1"}"#;
+    write(&test.from.join(".egstore/1.mancpn"), mark);
+    write_own_folder(&test.to);
+    write_older(&test.to.join(".egstore/1.mancpn"), mark);
+
+    test.move_to(&test.base).await.unwrap();
+
+    assert_game_in(&test.to);
+    let folders = std::fs::read_dir(&test.base).unwrap();
+    let mut folders = folders.map(|entry| entry.unwrap().path());
+    let kept = folders.find(|folder| *folder != test.to);
+    assert_own_folder(&kept.expect("the other copy is gone"));
+}
+
+#[tokio::test]
+async fn a_folder_that_a_power_cut_left_is_known_as_the_games() {
+    let _one = MOVES.lock().await;
+    let test = setup().await;
+    let as_it_was = test.legendary.path().join("as-it-was");
+    write(&test.legendary.path().join("saves-the-old-folder"), "");
+    test.move_to(&test.base).await.unwrap();
+    assert!(!test.to.join(".egstore").exists());
+
+    // The power went right after Legendary knew the new folder. The game was played since
+    std::fs::rename(&as_it_was, &test.from).unwrap();
+    write(&test.to.join("saves/slot1.dat"), "a later save");
+    let moved = test.move_to(test.from.parent().unwrap()).await;
+
+    assert!(moved.is_ok(), "{moved:?}");
+    let save = std::fs::read_to_string(test.from.join("saves/slot1.dat"));
+    assert_eq!(save.unwrap(), "a later save");
+    // With the older save
+    assert_eq!(entries(test.from.parent().unwrap()), 2);
 }

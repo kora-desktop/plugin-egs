@@ -20,8 +20,8 @@ use crate::types::cloud_sync::{CloudPath, CloudSyncOperation};
 use crate::types::results::{EmptyResult, ResultWithError};
 use crate::utils::child::command_sync;
 use crate::utils::move_game::{
-    check_destination, copy_folder_with_progress, discard_copy, is_same_folder, put_in_place,
-    remove_replaced, set_aside, undo_put_in_place,
+    check_destination, copy_folder_with_progress, discard_copy, handle_leftovers, is_same_folder,
+    put_in_place, remove_replaced, set_aside, undo_put_in_place,
 };
 use crate::utils::save_paths;
 use futures::StreamExt;
@@ -65,6 +65,28 @@ fn is_used_by_another(
     games.iter().any(|game| {
         game.app_name != app_id && !game.is_dlc && Path::new(&game.install_path) == folder
     })
+}
+
+/// Where a folder of a move says which game it has, in the format of the files for Epic's launcher.
+/// Without it a folder that is left after a power cut could not be told from the person's own.
+const MARK: &str = ".egstore/playtron-move.mancpn";
+
+async fn mark(folder: &Path, app_id: &str) {
+    let marked = async {
+        tokio::fs::create_dir_all(folder.join(".egstore")).await?;
+        let mark = serde_json::json!({ "AppName": app_id }).to_string();
+        tokio::fs::write(folder.join(MARK), mark).await
+    };
+    if let Err(err) = marked.await {
+        log::warn!("Could not mark {folder:?} for the move: {err}");
+    }
+}
+
+async fn remove_mark(folder: &Path) {
+    if tokio::fs::remove_file(folder.join(MARK)).await.is_ok() {
+        // Stays if it has other files
+        tokio::fs::remove_dir(folder.join(".egstore")).await.ok();
+    }
 }
 
 /// Fails if another game is installed in the new folder of a move, or if it can be the person's own.
@@ -412,7 +434,7 @@ impl EpicService {
         {
             let mut lock = MOVE_CANCELLATION_TOKEN.lock();
             if lock.is_some() {
-                return Err("An app move operation is already in progress".into());
+                return Err(PluginError::DownloadInProgress.into());
             }
             *lock = Some(cancellation.clone())
         }
@@ -443,10 +465,30 @@ impl EpicService {
         if is_same_folder(from, &to).await {
             return Ok(install_folder);
         }
+        handle_leftovers(&to).await;
         check_new_folder(&games, app_id, from, &to).await?;
 
+        mark(from, app_id).await;
+        let moved = self
+            .copy_and_switch(app_id, from, &to, cancellation, emitter)
+            .await;
+        // Only a crash leaves the mark. A folder that stays under another name can keep it
+        remove_mark(if moved.is_ok() { &to } else { from }).await;
+        moved?;
+        Ok(install_folder)
+    }
+
+    async fn copy_and_switch(
+        &self,
+        app_id: &str,
+        from: &Path,
+        to: &Path,
+        cancellation: CancellationToken,
+        emitter: &SignalEmitter<'_>,
+    ) -> EmptyResult {
+        let base_path = to.parent().and_then(Path::to_str).ok_or("Invalid folder")?;
         // legendary move doesn't support moving to a different drive
-        let mut progress = copy_folder_with_progress(from, &to, cancellation);
+        let mut progress = copy_folder_with_progress(from, to, cancellation);
         while let Some(progress) = progress.next().await {
             emitter
                 .move_item_progressed(app_id.to_owned(), progress?.into())
@@ -458,15 +500,15 @@ impl EpicService {
         let games = match self.legendary.get_recorded_apps().await {
             Ok(games) => games,
             Err(err) => {
-                discard_copy(&to).await;
+                discard_copy(to).await;
                 return Err(err);
             }
         };
-        if let Err(err) = check_new_folder(&games, app_id, from, &to).await {
-            discard_copy(&to).await;
+        if let Err(err) = check_new_folder(&games, app_id, from, to).await {
+            discard_copy(to).await;
             return Err(err);
         }
-        let replaced = put_in_place(&to).await?;
+        let replaced = put_in_place(to).await?;
         // Legendary doesn't always say when it fails, so ask it which folder it uses now
         let recorded = self.legendary.move_app_to_drive(app_id, base_path).await;
         let recorded_apps = match self.legendary.get_recorded_apps().await {
@@ -474,14 +516,14 @@ impl EpicService {
             Err(err) => {
                 log::error!("Keeping {from:?} and {replaced:?}, could not ask Legendary: {err}");
                 recorded?;
-                return Ok(install_folder);
+                return Ok(());
             }
         };
         let game_info = recorded_apps.iter().find(|game| game.app_name == app_id);
         let used = game_info.map(|game_info| PathBuf::from(&game_info.install_path));
-        if used.as_ref() != Some(&to) {
+        if used.as_deref() != Some(to) {
             if used.as_deref() == Some(from) {
-                undo_put_in_place(&to, replaced).await;
+                undo_put_in_place(to, replaced).await;
             } else {
                 log::error!("Keeping {from:?} and {to:?}, Legendary uses {used:?}");
             }
@@ -491,7 +533,7 @@ impl EpicService {
 
         if is_used_by_another(&games, app_id, from) {
             log::warn!("Keeping {from:?}, another game is installed in it");
-            return Ok(install_folder);
+            return Ok(());
         }
         // Legendary's record of the new folder has to be stored before the old one goes
         command_sync().await;
@@ -499,9 +541,9 @@ impl EpicService {
             log::error!("Could not rename {from:?}: {err}");
             from.to_owned()
         });
-        remove_replaced(&old, replaced, &to).await;
+        remove_replaced(&old, replaced, to).await;
 
-        Ok(install_folder)
+        Ok(())
     }
 
     pub async fn cancel_move(&self, _app_id: &str) {
