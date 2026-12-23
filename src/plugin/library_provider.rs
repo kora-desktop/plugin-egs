@@ -2,6 +2,7 @@
 
 use crate::constants::{LIBRARY_PROVIDER_ID, LIBRARY_PROVIDER_NAME};
 use crate::epic::service::EpicService;
+use crate::plugin::errors::PluginError;
 use crate::types::app::{
     AppEulaInformation, DownloadStage, InstalledApp, LaunchOption, ProviderItem,
 };
@@ -9,6 +10,7 @@ use crate::types::cloud_sync::CloudPath;
 use std::collections::HashMap;
 use zbus::fdo;
 use zbus::object_server::SignalEmitter;
+use zbus::DBusError;
 use zbus_macros::interface;
 
 pub struct LibraryProvider {
@@ -304,7 +306,7 @@ impl LibraryProvider {
         app_id: String,
         dest_path: String,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<()> {
+    ) -> Result<(), PluginError> {
         match self
             .service
             .move_item(app_id.clone(), dest_path, &emitter)
@@ -317,10 +319,18 @@ impl LibraryProvider {
                 Ok(())
             }
             Err(e) => {
-                emitter
-                    .move_item_failed(app_id.clone(), e.to_string())
-                    .await?;
-                Err(fdo::Error::Failed(e.to_string()))
+                // A client knows the errors by their bare names. It can see this one first in the
+                // signal or in the reply, so both have it.
+                let error = match e.downcast::<PluginError>() {
+                    Ok(error) => *error,
+                    Err(e) => PluginError::Generic(zbus::Error::Failure(e.to_string())),
+                };
+                let text = match &error {
+                    PluginError::Generic(error) => error.to_string(),
+                    error => error.name().to_string(),
+                };
+                emitter.move_item_failed(app_id.clone(), text).await?;
+                Err(error)
             }
         }
     }

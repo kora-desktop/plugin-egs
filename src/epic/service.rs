@@ -3,8 +3,10 @@ use crate::constants::LIBRARY_PROVIDER_ID;
 use crate::epic::models::LegendaryUserConfig;
 use crate::epic::overlay;
 use crate::epic::{
-    common::require_legendary, config::LegendaryConfig, legendary::Legendary,
-    models::LegendaryGameListInfo,
+    common::require_legendary,
+    config::LegendaryConfig,
+    legendary::Legendary,
+    models::{LegendaryGameListInfo, LegendaryInstalledGameResponse},
 };
 
 use crate::plugin::errors::PluginError;
@@ -16,14 +18,17 @@ use crate::types::app::{
 };
 use crate::types::cloud_sync::{CloudPath, CloudSyncOperation};
 use crate::types::results::{EmptyResult, ResultWithError};
+use crate::utils::child::command_sync;
+use crate::utils::move_game::{
+    copy_folder_with_progress, discard_copy, is_same_folder, put_in_place, remove_replaced,
+    set_aside, undo_put_in_place,
+};
 use crate::utils::save_paths;
-use crate::utils::system::move_folder_with_progress;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::fs;
 use tokio_util::sync::CancellationToken;
 use zbus::fdo;
 use zbus::object_server::SignalEmitter;
@@ -50,6 +55,18 @@ fn legendary_app_to_provider_item(legendary_app: &LegendaryGameListInfo) -> Prov
         release_date: 0,
     }
 }
+
+/// Whether another game is installed in `folder`. An add-on has the folder of its game.
+fn is_used_by_another(
+    games: &[LegendaryInstalledGameResponse],
+    app_id: &str,
+    folder: &Path,
+) -> bool {
+    games.iter().any(|game| {
+        game.app_name != app_id && !game.is_dlc && Path::new(&game.install_path) == folder
+    })
+}
+
 #[derive(Clone)]
 pub struct EpicService {
     config: LegendaryConfig,
@@ -367,12 +384,6 @@ impl EpicService {
         base_path: String,
         emitter: &SignalEmitter<'_>,
     ) -> ResultWithError<String> {
-        let game_info = match self.legendary.get_game_info(app_id.as_str()).await {
-            Ok(Some(game_info)) => game_info,
-            Ok(None) => return Err("Game not installed".into()),
-            Err(e) => return Err(format!("Get game info failed: {}", e).into()),
-        };
-
         let cancellation = CancellationToken::new();
         {
             let mut lock = MOVE_CANCELLATION_TOKEN.lock();
@@ -382,41 +393,82 @@ impl EpicService {
             *lock = Some(cancellation.clone())
         }
 
-        let from_path = game_info.install_path;
-        let folder_name = from_path.split('/').next_back().unwrap();
-        let path_buf = Path::new(&base_path).join(folder_name);
-        let dest_path = path_buf.to_str().unwrap();
-        log::info!("Moving from {} to {}", from_path, dest_path);
+        let moved = self
+            .move_game(&app_id, &base_path, cancellation, emitter)
+            .await;
+        *MOVE_CANCELLATION_TOKEN.lock() = None;
+        moved
+    }
 
-        // use util to move game folder since legendary move doesn't support moving to a different drive
-        fs::remove_dir_all(&dest_path).await.unwrap_or_default();
-        let mut progress = move_folder_with_progress(&from_path, dest_path, cancellation).await;
-        while let Some(progress) = progress.next().await {
-            match progress {
-                Ok(progress) => {
-                    emitter
-                        .move_item_progressed(app_id.clone(), progress.into())
-                        .await
-                        .ok();
-                }
-                Err(e) => {
-                    emitter
-                        .move_item_failed(app_id.clone(), e.to_string())
-                        .await
-                        .ok();
-                    *MOVE_CANCELLATION_TOKEN.lock() = None;
-                    return Err(e);
-                }
-            }
+    async fn move_game(
+        &self,
+        app_id: &str,
+        base_path: &str,
+        cancellation: CancellationToken,
+        emitter: &SignalEmitter<'_>,
+    ) -> ResultWithError<String> {
+        let games = self.legendary.get_installed_apps().await?;
+        let game_info = games.iter().find(|game| game.app_name == app_id);
+        let game_info = game_info.ok_or("Game not installed")?;
+
+        let from = Path::new(&game_info.install_path);
+        let folder_name = from.file_name().ok_or("Game has no install folder")?;
+        let to = Path::new(base_path).join(folder_name);
+        let install_folder = to.to_string_lossy().into_owned();
+        log::info!("Moving from {from:?} to {to:?}");
+        if is_same_folder(from, &to).await {
+            return Ok(install_folder);
+        }
+        if is_used_by_another(&games, app_id, &to) {
+            return Err(format!("Another game is installed in {to:?}").into());
         }
 
-        *MOVE_CANCELLATION_TOKEN.lock() = None;
+        // legendary move doesn't support moving to a different drive
+        let mut progress = copy_folder_with_progress(from, &to, cancellation);
+        while let Some(progress) = progress.next().await {
+            emitter
+                .move_item_progressed(app_id.to_owned(), progress?.into())
+                .await
+                .ok();
+        }
 
-        self.legendary
-            .move_app_to_drive(app_id.as_str(), &base_path)
-            .await?;
+        // One can have been installed there meanwhile
+        let games = match self.legendary.get_installed_apps().await {
+            Ok(games) if !is_used_by_another(&games, app_id, &to) => games,
+            games => {
+                discard_copy(&to).await;
+                games?;
+                return Err(format!("Another game is installed in {to:?}").into());
+            }
+        };
+        let replaced = put_in_place(&to).await?;
+        // Legendary doesn't always say when it fails, so ask it which folder it uses now
+        let recorded = self.legendary.move_app_to_drive(app_id, base_path).await;
+        let game_info = self.legendary.get_game_info(app_id).await?;
+        let used = game_info.map(|game_info| PathBuf::from(game_info.install_path));
+        if used.as_ref() != Some(&to) {
+            if used.as_deref() == Some(from) {
+                undo_put_in_place(&to, replaced).await;
+            } else {
+                log::error!("Keeping {from:?} and {to:?}, Legendary uses {used:?}");
+            }
+            recorded?;
+            return Err("Legendary did not record the new folder".into());
+        }
 
-        Ok(dest_path.to_string())
+        if is_used_by_another(&games, app_id, from) {
+            log::warn!("Keeping {from:?}, another game is installed in it");
+            return Ok(install_folder);
+        }
+        // Legendary's record of the new folder has to be stored before the old one goes
+        command_sync().await;
+        let old = set_aside(from, "old").await.unwrap_or_else(|err| {
+            log::error!("Could not rename {from:?}: {err}");
+            from.to_owned()
+        });
+        remove_replaced(&old, replaced, &to).await;
+
+        Ok(install_folder)
     }
 
     pub async fn cancel_move(&self, _app_id: &str) {
@@ -603,3 +655,7 @@ impl EpicService {
         Ok(serde_json::to_string(&item_meta)?)
     }
 }
+
+#[cfg(test)]
+#[path = "move_item_tests.rs"]
+mod move_item_tests;
