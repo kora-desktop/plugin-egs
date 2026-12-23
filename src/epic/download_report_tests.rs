@@ -10,8 +10,8 @@ const GAME: &str = r#"{"game": {"app_name": "game-1", "title": "Game", "version"
 "platform_versions": {}, "cloud_saves_supported": false, "is_dlc": false, "launch_options": []}}"#;
 const LOADED_HALF: &str = "echo '[DLManager] INFO: - Downloaded: 5.00 MiB, Written: 5.00 MiB'";
 
-/// Runs `script` as legendary and returns the names of the signals that tell its end. With
-/// `stop`, it is stopped once it runs.
+/// Runs `script` as legendary and returns the signals that tell its end, a failure with its
+/// reason. With `stop`, it is stopped once it runs.
 async fn signals_of(script: &str, stop: bool) -> Vec<String> {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let server = Builder::unix_stream(ours).p2p();
@@ -48,6 +48,10 @@ async fn signals_of(script: &str, stop: bool) -> Vec<String> {
         match name.as_deref() {
             Some("LaunchReady") => break,
             Some("InstallProgressed") | None => {}
+            Some(name @ "InstallFailed") => {
+                let (_, reason): (String, String) = message.body().deserialize().unwrap();
+                names.push(format!("{name}: {reason}"));
+            }
             Some(name) if message.message_type() == Type::Signal => names.push(name.to_owned()),
             Some(_) => {}
         }
@@ -72,14 +76,23 @@ async fn a_download_is_complete_only_when_legendary_says_so() {
     assert_eq!(signals_of(nothing_new, false).await, ["InstallCompleted"]);
 
     let crashed = format!("{LOADED_HALF}\nexit 1");
-    assert_eq!(signals_of(&crashed, false).await, ["InstallFailed"]);
+    assert_eq!(
+        signals_of(&crashed, false).await,
+        ["InstallFailed: Unexpected server response"]
+    );
 }
 
 #[tokio::test]
 async fn a_download_that_writes_nothing_any_more_is_not_complete() {
-    let warning = "echo '[FileWorker] WARNING: Writer queue empty!'";
-    let script = format!("{LOADED_HALF}\n{warning}\n{warning}\n{warning}\nsleep 1");
-    assert_eq!(signals_of(&script, false).await, ["InstallFailed"]);
+    // Legendary reports its progress between the warnings, and it runs on after them
+    let script = format!(
+        "{LOADED_HALF}\nfor i in 1 2 3; do
+            echo '[FileWorker] WARNING: Writer queue empty!'
+            echo \"[DLManager] INFO: = Progress: 5.00% (5/100), Running for 00:00:0$i\"
+        done\nwhile :; do sleep 0.1; done"
+    );
+    let failed = format!("InstallFailed: {}", PluginError::NetworkRequired.name());
+    assert_eq!(signals_of(&script, false).await, [failed]);
 }
 
 #[tokio::test]
@@ -89,4 +102,12 @@ async fn a_game_is_complete_once_its_last_dlc_is() {
     let start = Instant::now();
     assert_eq!(signals_of(&script, false).await, ["InstallCompleted"]);
     assert!(start.elapsed() >= Duration::from_millis(200));
+}
+
+#[tokio::test]
+async fn a_dlc_that_can_not_be_loaded_leaves_the_game_complete() {
+    let dlc = "echo 'The following DLCs are available for this game:'\necho ' - A DLC'";
+    let script =
+        format!("{LOADED_HALF}\n{dlc}\necho 'Installation cannot proceed, exiting.'\nexit 1");
+    assert_eq!(signals_of(&script, false).await, ["InstallCompleted"]);
 }

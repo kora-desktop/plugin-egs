@@ -55,6 +55,8 @@ use zbus::{object_server::SignalEmitter, DBusError};
 
 /// How long legendary may say nothing between a finished DLC and the next one
 const QUIET_AFTER_FINISH: Duration = Duration::from_secs(5 * 60);
+/// The line that Legendary writes between a game that is installed and its DLCs
+const DLCS_FOLLOW: &str = "The following DLCs are available for this game";
 
 lazy_static::lazy_static! {
     // Progress match regex
@@ -735,6 +737,7 @@ async fn handle_download(
     let mut empty_queue_warning_count = 0;
 
     let mut has_finished = false;
+    let mut is_game_installed = false;
 
     loop {
         // Each DLC tells that it has finished, and the game itself only after them
@@ -879,6 +882,11 @@ async fn handle_download(
             }
         }
 
+        // Told once the game itself is installed. A DLC that fails after it does not take that back.
+        if line.contains(DLCS_FOLLOW) {
+            is_game_installed = true;
+        }
+
         if SUCCESS_REGEX.is_match(&line) {
             log::info!("Finished downloading the app for app {}", app_id);
             has_finished = true;
@@ -905,7 +913,7 @@ async fn handle_download(
         }
     }
 
-    if !has_finished {
+    if !has_finished && !is_game_installed {
         return Err(PluginError::DownloadFailed.into());
     }
     LibraryProviderSignals::install_progressed(
