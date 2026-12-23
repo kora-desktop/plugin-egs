@@ -357,10 +357,8 @@ impl EpicService {
     }
 
     pub async fn pause_install(&self) -> fdo::Result<()> {
-        match self.legendary.pause_download().await {
-            Ok(_) => Ok(()),
-            Err(e) => Err(fdo::Error::Failed(e.to_string())),
-        }
+        self.legendary.pause_download().await;
+        Ok(())
     }
 
     pub async fn get_launch_options(
@@ -453,6 +451,7 @@ impl EpicService {
         cancellation: CancellationToken,
         emitter: &SignalEmitter<'_>,
     ) -> ResultWithError<String> {
+        self.legendary.end_download_to_move(app_id).await;
         let games = self.legendary.get_recorded_apps().await?;
         let game_info = games.iter().find(|game| game.app_name == app_id);
         let game_info = game_info.ok_or("Game not installed")?;

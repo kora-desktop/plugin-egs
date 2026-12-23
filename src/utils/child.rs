@@ -37,7 +37,6 @@ lazy_static! {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Sig {
-    Int = 2,
     Kill = 9,
 }
 
@@ -65,12 +64,6 @@ async fn terminate_inner(pid: &str, sig: Sig) {
 pub fn sig_kill(pid: String) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
     Box::pin(async move {
         terminate_inner(&pid, Sig::Kill).await;
-    })
-}
-
-pub fn sig_int(pid: String) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
-    Box::pin(async move {
-        terminate_inner(&pid, Sig::Int).await;
     })
 }
 
