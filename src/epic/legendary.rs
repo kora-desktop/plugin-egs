@@ -15,6 +15,7 @@ use crate::{
             EPIC_MAX_WRITER_QUEUE_EMPTY_ERROR_COUNT,
         },
         constants::LANG_CONFIG_VALUES,
+        download_process::{Download, DownloadProcess, StopLimits},
         models::{
             DownloadSizeType, LegendaryGameInfo, LegendaryGameListInfo,
             LegendaryInstalledGameResponse, LegendarySandboxType,
@@ -32,10 +33,7 @@ use crate::{
         results::{EmptyResult, ResultWithError},
     },
     utils::{
-        child::{
-            command, command_sync, deserialize_json, sig_int, sig_kill, stream_process_output,
-            OutputLine,
-        },
+        child::{command, command_sync, deserialize_json, stream_process_output, OutputLine},
         strings::regex_capture,
         system::{bytes_to_megabytes, megabytes_to_bytes},
     },
@@ -44,14 +42,10 @@ use chrono::NaiveDateTime;
 use log::info;
 use parking_lot::Mutex;
 use regex::Regex;
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 use std::{path::Path, process::Stdio};
 use std::{path::PathBuf, time::Duration};
-use tokio::{
-    process::{Child, Command},
-    sync::mpsc::Receiver,
-    time::Instant,
-};
+use tokio::{process::Command, sync::mpsc::Receiver, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zbus::{object_server::SignalEmitter, DBusError};
 
@@ -104,17 +98,15 @@ fn sync_failure(
     }
 }
 
-#[derive(Debug)]
-pub struct DownloadSession {
-    process: Option<Child>,
-}
+/// How long moving a game waits for its stopped download, as long as a stop took before
+const MOVE_PATIENCE: Duration = Duration::from_secs(10);
 
 lazy_static::lazy_static! {
     /// Whether owned apps are being fetched
     pub static ref FETCHING_APPS: Mutex<bool> = Mutex::new(false);
     static ref SAVE_DATES_REGEX: Regex = Regex::new(r"save date: (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})").unwrap();
     static ref MOVE_CANCELLATION_TOKEN: Mutex<Option<CancellationToken>> = Mutex::default();
-    static ref INSTALL_REAPER: Arc<tokio::sync::Mutex<DownloadSession>> = Arc::new(tokio::sync::Mutex::new(DownloadSession { process: None}));
+    static ref DOWNLOAD: DownloadProcess = DownloadProcess::new(StopLimits::default());
 }
 
 #[derive(Clone)]
@@ -446,18 +438,8 @@ impl Legendary {
 
         // Execute legendary command
         let mut command = Command::new(&self.config.legendary_command);
-        command
-            .args(arguments)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let mut download_session = INSTALL_REAPER.lock().await;
-        download_session.process = Some(child);
-
-        // Set child for session
-        info!("Reaper initialized");
+        command.args(arguments);
+        let (stdout, stderr, download) = DOWNLOAD.start(&app_id, &mut command).await?;
         let emitter = emitter.into_owned();
         let install_directory = Path::new(&base_path).join(folder_name);
         let total_download_size = game_info.get_download_size();
@@ -476,46 +458,27 @@ impl Legendary {
             .await;
             let rx = stream_process_output(stdout, stderr);
 
-            if let Err(err) = handle_download(&game_info, rx, emitter.clone()).await {
-                log::error!("Download failed: {}", err);
-                let _ = LibraryProviderSignals::install_failed(
-                    &emitter,
-                    &app_id,
-                    "Unexpected server response",
-                )
-                .await;
-
-                return Err(PluginError::DownloadFailed);
-            }
-            let _ =
-                LibraryProviderSignals::install_completed(&emitter.clone(), app_id.clone()).await;
-            Ok(())
+            let result = report_download(&game_info, rx, emitter, &download).await;
+            DOWNLOAD.finish(&download).await;
+            result
         });
 
         Ok(())
     }
 
-    pub async fn pause_download(&self) -> ResultWithError<i32> {
+    /// Stops the download. Returns once nothing writes to the game's files any more.
+    pub async fn pause_download(&self) {
         log::info!("Pausing download");
-        let mut download_session = INSTALL_REAPER.lock().await;
-        if let Some(child) = &mut download_session.process {
-            if let Some(pid) = child.id().map(|id| id.to_string()) {
-                sig_int(pid.clone()).await;
-                if tokio::time::timeout(Duration::from_secs(5), child.wait())
-                    .await
-                    .is_err()
-                {
-                    log::error!("Failed to SIGINT install process, killing");
-                    sig_kill(pid).await;
-                    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-                }
-            }
+        if DOWNLOAD.stop().await {
+            log::info!("Download paused");
         } else {
-            log::error!("No install reaper found");
-        };
-        download_session.process = None;
-        log::info!("Download paused");
-        Ok(0)
+            log::info!("No download to pause");
+        }
+    }
+
+    /// Makes sure no download writes to the files of a game that is about to move.
+    pub async fn end_download_to_move(&self, app_id: &str) {
+        DOWNLOAD.end(app_id, MOVE_PATIENCE).await;
     }
 
     /// Imports a game into legendary
@@ -671,6 +634,8 @@ impl Legendary {
     /// Uninstall an app
     pub async fn uninstall(&self, app_id: &str) -> EmptyResult {
         info!("Running legendary uninstall for app:{}", app_id);
+        // Nothing of the download is worth waiting for
+        DOWNLOAD.end(app_id, Duration::ZERO).await;
         execute_legendary_handle_auth_raw(
             self.config.legendary_command.clone(),
             ["uninstall", app_id, "--yes"],
@@ -707,11 +672,38 @@ impl Legendary {
     }
 }
 
+/// Follows a download and tells how it ended, unless it was stopped.
+async fn report_download(
+    game_info: &LegendaryGameInfo,
+    rx: Receiver<OutputLine>,
+    emitter: SignalEmitter<'_>,
+    download: &Download,
+) -> EmptyResult {
+    let app_id = &game_info.game.app_name;
+    let result = handle_download(game_info, rx, emitter.clone(), download).await;
+    // The game may be downloading again by now, and this is not that download's result
+    if download.is_stopped() {
+        return Ok(());
+    }
+
+    if let Err(err) = result {
+        log::error!("Download failed: {}", err);
+        let _ =
+            LibraryProviderSignals::install_failed(&emitter, app_id, "Unexpected server response")
+                .await;
+
+        return Err(PluginError::DownloadFailed.into());
+    }
+    let _ = LibraryProviderSignals::install_completed(&emitter, app_id.clone()).await;
+    Ok(())
+}
+
 /// Handles the download thread when download is in progress
 async fn handle_download(
     game_info: &LegendaryGameInfo,
     mut rx: Receiver<OutputLine>,
     emitter: SignalEmitter<'_>,
+    download: &Download,
 ) -> EmptyResult {
     let app_id = game_info.game.app_name.clone();
     info!(
@@ -738,6 +730,9 @@ async fn handle_download(
         };
 
         log::debug!("Epicdownloader: {}", line);
+        if download.is_stopped() {
+            break;
+        }
 
         if let Ok(size) = parse_size(&line, DownloadSizeType::Disk) {
             if size > disk_size {
@@ -1110,3 +1105,7 @@ esac"#;
         std::fs::remove_dir_all(program.parent().unwrap()).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "download_report_tests.rs"]
+mod download_report_tests;
