@@ -20,8 +20,8 @@ use crate::types::cloud_sync::{CloudPath, CloudSyncOperation};
 use crate::types::results::{EmptyResult, ResultWithError};
 use crate::utils::child::command_sync;
 use crate::utils::move_game::{
-    copy_folder_with_progress, discard_copy, is_same_folder, put_in_place, remove_replaced,
-    set_aside, undo_put_in_place,
+    check_destination, copy_folder_with_progress, discard_copy, is_same_folder, put_in_place,
+    remove_replaced, set_aside, undo_put_in_place,
 };
 use crate::utils::save_paths;
 use futures::StreamExt;
@@ -65,6 +65,30 @@ fn is_used_by_another(
     games.iter().any(|game| {
         game.app_name != app_id && !game.is_dlc && Path::new(&game.install_path) == folder
     })
+}
+
+/// Fails if another game is installed in the new folder of a move, or if it can be the person's own.
+/// Only the files for Epic's launcher tell which game a folder has.
+async fn check_new_folder(
+    games: &[LegendaryInstalledGameResponse],
+    app_id: &str,
+    from: &Path,
+    to: &Path,
+) -> EmptyResult {
+    if is_used_by_another(games, app_id, to) {
+        return Err(format!("Another game is installed in {to:?}").into());
+    }
+    let is_this_game = std::fs::read_dir(to.join(".egstore")).is_ok_and(|files| {
+        files.flatten().map(|file| file.path()).any(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "mancpn")
+                && std::fs::read(path)
+                    .ok()
+                    .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+                    .is_some_and(|data| data["AppName"] == app_id)
+        })
+    });
+    Ok(check_destination(from, to, is_this_game).await?)
 }
 
 #[derive(Clone)]
@@ -407,7 +431,7 @@ impl EpicService {
         cancellation: CancellationToken,
         emitter: &SignalEmitter<'_>,
     ) -> ResultWithError<String> {
-        let games = self.legendary.get_installed_apps().await?;
+        let games = self.legendary.get_recorded_apps().await?;
         let game_info = games.iter().find(|game| game.app_name == app_id);
         let game_info = game_info.ok_or("Game not installed")?;
 
@@ -419,9 +443,7 @@ impl EpicService {
         if is_same_folder(from, &to).await {
             return Ok(install_folder);
         }
-        if is_used_by_another(&games, app_id, &to) {
-            return Err(format!("Another game is installed in {to:?}").into());
-        }
+        check_new_folder(&games, app_id, from, &to).await?;
 
         // legendary move doesn't support moving to a different drive
         let mut progress = copy_folder_with_progress(from, &to, cancellation);
@@ -433,19 +455,30 @@ impl EpicService {
         }
 
         // One can have been installed there meanwhile
-        let games = match self.legendary.get_installed_apps().await {
-            Ok(games) if !is_used_by_another(&games, app_id, &to) => games,
-            games => {
+        let games = match self.legendary.get_recorded_apps().await {
+            Ok(games) => games,
+            Err(err) => {
                 discard_copy(&to).await;
-                games?;
-                return Err(format!("Another game is installed in {to:?}").into());
+                return Err(err);
             }
         };
+        if let Err(err) = check_new_folder(&games, app_id, from, &to).await {
+            discard_copy(&to).await;
+            return Err(err);
+        }
         let replaced = put_in_place(&to).await?;
         // Legendary doesn't always say when it fails, so ask it which folder it uses now
         let recorded = self.legendary.move_app_to_drive(app_id, base_path).await;
-        let game_info = self.legendary.get_game_info(app_id).await?;
-        let used = game_info.map(|game_info| PathBuf::from(game_info.install_path));
+        let recorded_apps = match self.legendary.get_recorded_apps().await {
+            Ok(apps) => apps,
+            Err(err) => {
+                log::error!("Keeping {from:?} and {replaced:?}, could not ask Legendary: {err}");
+                recorded?;
+                return Ok(install_folder);
+            }
+        };
+        let game_info = recorded_apps.iter().find(|game| game.app_name == app_id);
+        let used = game_info.map(|game_info| PathBuf::from(&game_info.install_path));
         if used.as_ref() != Some(&to) {
             if used.as_deref() == Some(from) {
                 undo_put_in_place(&to, replaced).await;

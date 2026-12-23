@@ -9,12 +9,21 @@ use zbus::{connection::Builder, Connection};
 // Keeps the install path in a file beside it, as Legendary does in its installed.json.
 const FAKE_LEGENDARY: &str = r#"dir=$(dirname "$0")
 case "$1" in
-list-installed) other=$(cat "$dir/other" 2>/dev/null)
-  [ ! -e "$dir/arrives" ] || mv "$dir/arrives" "$dir/other"
+list-installed) case "$*" in *--check-updates*) [ ! -e "$dir/offline" ] ||
+    { echo "[cli] ERROR: Login failed! Not checking for updates." >&2; exit 1; } ;; esac
+  # A folder that arrives comes with the second question, after the copy
+  if [ -e "$dir/arriving" ]; then
+    to=$(cat "$dir/arriving"); mkdir -p "$to"; echo "another game" > "$to/other.bin"
+    mv "$dir/arriving" "$dir/$(cat "$dir/arrives-as" 2>/dev/null || echo other)"
+  fi
+  [ ! -e "$dir/arrives" ] || mv "$dir/arrives" "$dir/arriving"
+  other=$(cat "$dir/other" 2>/dev/null)
   printf '[%s%s]' "$(sed "s|PATH|$(cat "$dir/path")|" "$dir/game.json")" \
     "${other:+,$(sed "s|PATH|$other|; s|game-1|game-2|" "$dir/game.json")}" ;;
 move) if [ -e "$dir/fails" ]; then echo "[cli] ERROR: no space left" >&2; exit 1; fi
-      printf '%s/Game' "$3" > "$dir/path" ;;
+      printf '%s/Game' "$3" > "$dir/path"
+      [ ! -e "$dir/goes-offline" ] || mv "$dir/goes-offline" "$dir/offline"
+      [ ! -e "$dir/syncs" ] || echo "written for the new folder" > "$3/Game/.egstore/1.mancpn" ;;
 esac"#;
 
 const GAME: &str = r#"{"app_name": "game-1", "base_urls": [], "can_run_offline": true,
@@ -38,6 +47,23 @@ fn assert_game_in(folder: &Path) {
     let read = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap();
     assert_eq!(read("game.bin"), "the whole game");
     assert_eq!(read("saves/slot1.dat"), "the newest save");
+}
+
+/// A folder with the names of the game's files, but older and with other contents.
+fn write_own_folder(folder: &Path) {
+    for file in ["game.bin", "saves/slot1.dat"] {
+        write(&folder.join(file), "my own");
+        let file = std::fs::File::options().write(true).open(folder.join(file));
+        let written = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        file.unwrap().set_modified(written).unwrap();
+    }
+}
+
+fn assert_own_folder(folder: &Path) {
+    for file in ["game.bin", "saves/slot1.dat"] {
+        let content = std::fs::read_to_string(folder.join(file)).unwrap();
+        assert_eq!(content, "my own");
+    }
 }
 
 fn entries(folder: &Path) -> usize {
@@ -130,10 +156,45 @@ async fn a_move_takes_the_whole_game() {
 }
 
 #[tokio::test]
+async fn a_move_ends_well_if_epics_servers_go_away_meanwhile() {
+    let _one = MOVES.lock().await;
+    let test = setup().await;
+    write(&test.legendary.path().join("goes-offline"), "");
+
+    let moved = test.move_to(&test.base).await;
+
+    assert!(test.legendary.path().join("offline").exists());
+    assert_eq!(moved.as_deref(), Ok(test.to.to_str().unwrap()));
+    assert_game_in(&test.to);
+    assert_eq!(test.legendary_path(), test.to);
+    assert_eq!(entries(test.from.parent().unwrap()), 0);
+}
+
+#[tokio::test]
+async fn files_written_for_epics_launcher_do_not_keep_the_old_folder() {
+    let _one = MOVES.lock().await;
+    let test = setup().await;
+    write(&test.from.join(".egstore/1.mancpn"), "for the old folder");
+    write(&test.legendary.path().join("syncs"), "");
+
+    let moved = test.move_to(&test.base).await;
+
+    assert!(moved.is_ok(), "{moved:?}");
+    assert_game_in(&test.to);
+    let launcher = std::fs::read_to_string(test.to.join(".egstore/1.mancpn")).unwrap();
+    assert_eq!(launcher, "written for the new folder\n");
+    assert_eq!(entries(test.from.parent().unwrap()), 0);
+}
+
+#[tokio::test]
 async fn a_failed_copy_keeps_the_old_game() {
     let _one = MOVES.lock().await;
     let test = setup().await;
     write(&test.to.join("notes.txt"), "not ours");
+    write(
+        &test.to.join(".egstore/1.mancpn"),
+        r#"{"AppName": "game-1"}"#,
+    );
     set_mode(&test.from.join("game.bin"), 0);
 
     let moved = test.move_to(&test.base).await;
@@ -142,7 +203,7 @@ async fn a_failed_copy_keeps_the_old_game() {
     assert!(moved.is_err());
     test.assert_not_moved();
     assert!(test.to.join("notes.txt").exists());
-    assert_eq!(entries(&test.to), 1);
+    assert_eq!(entries(&test.to), 2);
     assert_eq!(entries(&test.base), 1);
 }
 
@@ -175,10 +236,14 @@ async fn an_old_folder_that_cannot_be_removed_is_no_failure() {
 }
 
 #[tokio::test]
-async fn a_file_that_is_only_at_the_destination_is_kept() {
+async fn a_file_that_only_another_copy_of_the_game_has_is_kept() {
     let _one = MOVES.lock().await;
     let test = setup().await;
     write(&test.to.join("notes.txt"), "not ours");
+    write(
+        &test.to.join(".egstore/1.mancpn"),
+        r#"{"AppName": "game-1"}"#,
+    );
 
     test.move_to(&test.base).await.unwrap();
 
@@ -292,7 +357,6 @@ async fn another_game_at_the_destination_is_left_alone() {
 async fn another_game_that_arrives_during_the_copy_is_left_alone() {
     let _one = MOVES.lock().await;
     let test = setup().await;
-    write(&test.to.join("other.bin"), "another game");
     write(
         &test.legendary.path().join("arrives"),
         test.to.to_str().unwrap(),
@@ -321,4 +385,35 @@ async fn an_old_folder_that_another_game_uses_stays() {
     assert_game_in(&test.to);
     assert_game_in(&test.from);
     assert_eq!(test.legendary_path(), test.to);
+}
+
+#[tokio::test]
+async fn a_folder_of_the_person_is_left_alone() {
+    let _one = MOVES.lock().await;
+    let test = setup().await;
+    write_own_folder(&test.to);
+
+    let moved = test.move_to(&test.base).await;
+
+    assert!(moved.is_err());
+    test.assert_not_moved();
+    assert_own_folder(&test.to);
+    assert_eq!(entries(&test.base), 1);
+}
+
+#[tokio::test]
+async fn a_folder_of_the_person_that_arrives_during_the_copy_is_left_alone() {
+    let _one = MOVES.lock().await;
+    let test = setup().await;
+    let arrives = test.legendary.path().join("arrives");
+    write(&arrives, test.to.to_str().unwrap());
+    write(&test.legendary.path().join("arrives-as"), "own-folder");
+
+    let moved = test.move_to(&test.base).await;
+
+    assert!(moved.is_err());
+    test.assert_not_moved();
+    assert!(test.to.join("other.bin").exists());
+    assert_eq!(entries(&test.to), 1);
+    assert_eq!(entries(&test.base), 1);
 }

@@ -21,10 +21,17 @@ use regex::Regex;
 use tokio::{fs, io::AsyncReadExt, process::Command, task::spawn_blocking};
 use tokio_util::sync::CancellationToken;
 
-use crate::{plugin::errors::PluginError, types::results::U8Result};
+use crate::{
+    plugin::errors::PluginError,
+    types::results::{ResultWithError, U8Result},
+};
 
 /// Starts the names of the folders a move works in, beside the game's own.
 const MOVE_PREFIX: &str = ".playtron-move-";
+
+/// When Legendary syncs with Epic's launcher, it writes these files anew for the new folder. They
+/// come from its own data and hold nothing of the person's, so the old ones are not compared.
+const NOT_LAUNCHER_FILES: &str = "--exclude=/.egstore";
 
 /// A folder beside `game` that only a move uses.
 fn beside(game: &Path, what: &str) -> PathBuf {
@@ -48,6 +55,17 @@ pub async fn is_same_folder(from: &Path, to: &Path) -> bool {
         (Ok(from), Ok(to)) => (from.dev(), from.ino()) == (to.dev(), to.ino()),
         _ => false,
     }
+}
+
+/// Fails if there is a folder at `to` that can be the person's own. It is not if `is_this_game`, or if
+/// the game has everything in it.
+pub async fn check_destination(from: &Path, to: &Path, is_this_game: bool) -> IoResult<()> {
+    let is_free = fs::symlink_metadata(to).await.is_err();
+    if is_free || is_this_game || matches!(find_difference(to, from, &[]).await, Ok(None)) {
+        return Ok(());
+    }
+    let text = format!("There is already another folder at {to:?}");
+    Err(Error::new(ErrorKind::AlreadyExists, text))
 }
 
 /// Copies the game to a folder beside `to`, for `put_in_place`. A failure or a cancel removes it.
@@ -126,9 +144,16 @@ fn copy_into(
             .arg(from.join(""))
             .arg(&staging)
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
         let mut stdout = command.stdout.take().unwrap();
+        let mut stderr = command.stderr.take().unwrap();
+        let errors = tokio::spawn(async move {
+            let mut errors = Vec::new();
+            stderr.read_to_end(&mut errors).await.ok();
+            String::from_utf8_lossy(&errors).into_owned()
+        });
         let progress_regex = Regex::new(r"\s(\d+)%\s").unwrap();
         let mut buffer = [0; 1];
         let mut line = Vec::new();
@@ -163,10 +188,14 @@ fn copy_into(
 
         let status = command.wait().await?;
         if !status.success() {
+            check_space(&errors.await?)?;
             Err(format!("rsync could not copy {from:?}: {status}"))?;
         }
 
-        flush(&staging).await?;
+        if let Err(err) = flush(&staging).await {
+            check_space(&err.to_string())?;
+            Err(err)?;
+        }
         if let Some(change) = find_difference(&from, &staging, &["--delete"]).await? {
             Err(format!("{from:?} changed during the move: {change}"))?;
         }
@@ -174,6 +203,15 @@ fn copy_into(
             Err(PluginError::MoveItemCancelled)?;
         }
     }
+}
+
+/// Fails with the error a client knows if `errors` say that the drive is full.
+fn check_space(errors: &str) -> ResultWithError<()> {
+    log::error!("Could not copy: {errors}");
+    if errors.contains("No space left on device") {
+        return Err(PluginError::NotEnoughSpace.into());
+    }
+    Ok(())
 }
 
 /// Removes the finished copy, when it cannot be put in place.
@@ -184,7 +222,14 @@ pub async fn discard_copy(to: &Path) {
 /// Gives the finished copy the name `to`. Returns where the folder is that was there before.
 pub async fn put_in_place(to: &Path) -> IoResult<Option<PathBuf>> {
     let replaced = match fs::symlink_metadata(to).await {
-        Ok(_) => Some(set_aside(to, "replaced").await?),
+        Ok(_) => match set_aside(to, "replaced").await {
+            Ok(replaced) => Some(replaced),
+            Err(err) => {
+                log::error!("Could not rename what is at {to:?}, removing the copy: {err}");
+                discard_copy(to).await;
+                return Err(err);
+            }
+        },
         Err(_) => None,
     };
     let placed = match fs::rename(beside(to, "new"), to).await {
@@ -227,7 +272,7 @@ pub async fn remove_replaced(old: &Path, replaced: Option<PathBuf>, to: &Path) {
 }
 
 async fn remove_old(old: &Path, to: &Path) -> IoResult<()> {
-    if let Some(change) = find_difference(old, to, &[]).await? {
+    if let Some(change) = find_difference(old, to, &[NOT_LAUNCHER_FILES]).await? {
         log::warn!("Bringing over what was written to {old:?} during the move: {change}");
         let late = beside(to, "late");
         let brought = bring_over(old, &late, to).await;
@@ -236,7 +281,7 @@ async fn remove_old(old: &Path, to: &Path) -> IoResult<()> {
     }
     // Without this a power cut could bring back the old folder's name, but not its files
     flush(old).await?;
-    remove_if_in(to, old, &[]).await
+    remove_if_in(to, old, &[NOT_LAUNCHER_FILES]).await
 }
 
 /// Copies what differs to a folder of its own first: a file that is still being written must not
@@ -244,9 +289,10 @@ async fn remove_old(old: &Path, to: &Path) -> IoResult<()> {
 async fn bring_over(old: &Path, late: &Path, to: &Path) -> IoResult<()> {
     remove_folder(late).await;
     let compare_dest = format!("--compare-dest={}", to.display());
-    rsync(old, late, &["--chmod=Du+w", &compare_dest]).await?;
+    let options = [NOT_LAUNCHER_FILES, &compare_dest];
+    rsync(old, late, &[&["--chmod=Du+w"][..], &options].concat()).await?;
     flush(late).await?;
-    if let Some(change) = find_difference(old, late, &[&compare_dest]).await? {
+    if let Some(change) = find_difference(old, late, &options).await? {
         return Err(Error::other(format!("still being written: {change}")));
     }
     rsync(late, to, &["--update"]).await?;
@@ -409,6 +455,47 @@ mod tests {
 
         assert_eq!(names(&to), ["notes.txt"]);
         assert_eq!(names(to.parent().unwrap()), ["Game"]);
+    }
+
+    #[tokio::test]
+    async fn a_destination_that_cannot_be_set_aside_keeps_what_it_has() {
+        let (_dir, from, to) = game();
+        // The names a move uses are longer: the copy's still fits on a drive, the other does not
+        let to = to.with_file_name("G".repeat(230));
+        write(&to.join("notes.txt"), "not ours", 1);
+
+        copy(&from, &to, CancellationToken::new()).await.unwrap();
+        assert!(put_in_place(&to).await.is_err());
+
+        assert_eq!(names(&to), ["notes.txt"]);
+        assert_eq!(names(to.parent().unwrap()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_folder_of_the_game_is_no_other_folder() {
+        let (_dir, from, to) = game();
+        assert!(check_destination(&from, &to, false).await.is_ok());
+        std::fs::create_dir_all(&to).unwrap();
+        assert!(check_destination(&from, &to, false).await.is_ok());
+
+        copy(&from, &to, CancellationToken::new()).await.unwrap();
+        put_in_place(&to).await.unwrap();
+        assert!(check_destination(&from, &to, false).await.is_ok());
+
+        write(&to.join("game.bin"), "an older file", 0);
+        assert!(check_destination(&from, &to, false).await.is_err());
+        assert!(check_destination(&from, &to, true).await.is_ok());
+    }
+
+    #[test]
+    fn a_full_drive_has_an_error_of_its_own() {
+        // What rsync 3.5 says
+        let full = r#"rsync: [receiver] write failed on "/d/game.bin": No space left on device (28)
+rsync error: error in file IO (code 11) at receiver.c(644) [receiver=3.5.0]"#;
+        let error = check_space(full).unwrap_err();
+        let error = error.downcast_ref::<PluginError>();
+        assert!(matches!(error, Some(PluginError::NotEnoughSpace)));
+        assert!(check_space("rsync: Permission denied (13)").is_ok());
     }
 
     #[tokio::test]
