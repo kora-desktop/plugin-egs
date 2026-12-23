@@ -45,9 +45,16 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::{path::Path, process::Stdio};
 use std::{path::PathBuf, time::Duration};
-use tokio::{process::Command, sync::mpsc::Receiver, time::Instant};
+use tokio::{
+    process::Command,
+    sync::mpsc::Receiver,
+    time::{timeout, Instant},
+};
 use tokio_util::sync::CancellationToken;
 use zbus::{object_server::SignalEmitter, DBusError};
+
+/// How long legendary may say nothing between a finished DLC and the next one
+const QUIET_AFTER_FINISH: Duration = Duration::from_secs(5 * 60);
 
 lazy_static::lazy_static! {
     // Progress match regex
@@ -688,9 +695,12 @@ async fn report_download(
 
     if let Err(err) = result {
         log::error!("Download failed: {}", err);
-        let _ =
-            LibraryProviderSignals::install_failed(&emitter, app_id, "Unexpected server response")
-                .await;
+        // Playserve tries again by itself when it was the network
+        let reason = match err.downcast_ref::<PluginError>() {
+            Some(err @ PluginError::NetworkRequired) => err.name().to_string(),
+            _ => "Unexpected server response".to_owned(),
+        };
+        let _ = LibraryProviderSignals::install_failed(&emitter, app_id, &reason).await;
 
         return Err(PluginError::DownloadFailed.into());
     }
@@ -724,14 +734,25 @@ async fn handle_download(
     // If we receive this warning in the logs 2 times without any progress, we should retry download
     let mut empty_queue_warning_count = 0;
 
-    while let Some(line) = rx.recv().await {
+    let mut has_finished = false;
+
+    loop {
+        // Each DLC tells that it has finished, and the game itself only after them
+        let line = if has_finished {
+            timeout(QUIET_AFTER_FINISH, rx.recv())
+                .await
+                .unwrap_or_default()
+        } else {
+            rx.recv().await
+        };
         let line = match line {
-            OutputLine::Stdout(s) | OutputLine::Stderr(s) => s,
+            Some(OutputLine::Stdout(s) | OutputLine::Stderr(s)) => s,
+            None => break,
         };
 
         log::debug!("Epicdownloader: {}", line);
         if download.is_stopped() {
-            break;
+            return Ok(());
         }
 
         if let Ok(size) = parse_size(&line, DownloadSizeType::Disk) {
@@ -751,11 +772,8 @@ async fn handle_download(
             empty_queue_warning_count += 1;
 
             if empty_queue_warning_count >= EPIC_MAX_WRITER_QUEUE_EMPTY_ERROR_COUNT {
-                log::error!(
-                    "Legendary not progressing download for app_id:{}, retrying",
-                    app_id
-                );
-                break;
+                log::error!("Legendary not progressing download for app_id:{}", app_id);
+                return Err(PluginError::NetworkRequired.into());
             }
         }
 
@@ -863,16 +881,8 @@ async fn handle_download(
 
         if SUCCESS_REGEX.is_match(&line) {
             log::info!("Finished downloading the app for app {}", app_id);
-            LibraryProviderSignals::install_progressed(
-                &emitter,
-                app_id.clone(),
-                DownloadStage::Downloading,
-                total_size as u64,
-                total_size as u64,
-                100.0,
-            )
-            .await?;
-            break;
+            has_finished = true;
+            continue;
         }
 
         if NOT_AUTHED_ERROR_REGEX.is_match(&line) {
@@ -895,6 +905,18 @@ async fn handle_download(
         }
     }
 
+    if !has_finished {
+        return Err(PluginError::DownloadFailed.into());
+    }
+    LibraryProviderSignals::install_progressed(
+        &emitter,
+        app_id.clone(),
+        DownloadStage::Downloading,
+        total_size as u64,
+        total_size as u64,
+        100.0,
+    )
+    .await?;
     Ok(())
 }
 

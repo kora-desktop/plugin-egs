@@ -60,3 +60,33 @@ async fn a_stopped_download_tells_no_result() {
     let script = format!("{LOADED_HALF}\nwhile :; do sleep 0.1; done");
     assert!(signals_of(&script, true).await.is_empty());
 }
+
+const FINISHED: &str = "echo '[cli] INFO: Finished installation process in 1.00 seconds.'";
+
+#[tokio::test]
+async fn a_download_is_complete_only_when_legendary_says_so() {
+    let finished = format!("{LOADED_HALF}\n{FINISHED}");
+    assert_eq!(signals_of(&finished, false).await, ["InstallCompleted"]);
+
+    let nothing_new = "echo 'the game is either already up to date or has not changed. Exiting...'";
+    assert_eq!(signals_of(nothing_new, false).await, ["InstallCompleted"]);
+
+    let crashed = format!("{LOADED_HALF}\nexit 1");
+    assert_eq!(signals_of(&crashed, false).await, ["InstallFailed"]);
+}
+
+#[tokio::test]
+async fn a_download_that_writes_nothing_any_more_is_not_complete() {
+    let warning = "echo '[FileWorker] WARNING: Writer queue empty!'";
+    let script = format!("{LOADED_HALF}\n{warning}\n{warning}\n{warning}\nsleep 1");
+    assert_eq!(signals_of(&script, false).await, ["InstallFailed"]);
+}
+
+#[tokio::test]
+async fn a_game_is_complete_once_its_last_dlc_is() {
+    let script = format!("{FINISHED}\nsleep 0.2\n{LOADED_HALF}\nexit 1");
+    // The first DLC finished; what comes after it does not take that back, but is waited for
+    let start = Instant::now();
+    assert_eq!(signals_of(&script, false).await, ["InstallCompleted"]);
+    assert!(start.elapsed() >= Duration::from_millis(200));
+}
