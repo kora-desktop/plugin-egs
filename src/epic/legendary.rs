@@ -549,11 +549,20 @@ impl Legendary {
     }
 
     pub async fn get_installed_apps(&self) -> ResultWithError<Vec<LegendaryInstalledGameResponse>> {
-        let (stdout, stderr, status) = command(
-            &self.config.legendary_command,
-            ["list-installed", "--check-updates", "--json"],
-        )
-        .await?;
+        self.list_installed(&["list-installed", "--check-updates", "--json"])
+            .await
+    }
+
+    /// What Legendary has recorded, without asking Epic's servers
+    pub async fn get_recorded_apps(&self) -> ResultWithError<Vec<LegendaryInstalledGameResponse>> {
+        self.list_installed(&["list-installed", "--json"]).await
+    }
+
+    async fn list_installed(
+        &self,
+        arguments: &[&str],
+    ) -> ResultWithError<Vec<LegendaryInstalledGameResponse>> {
+        let (stdout, stderr, status) = command(&self.config.legendary_command, arguments).await?;
 
         check_invalid_legendary_response(&stdout)?;
         check_invalid_legendary_response(&stderr)?;
@@ -600,23 +609,6 @@ impl Legendary {
         }
 
         Ok(new_versions)
-    }
-
-    pub async fn get_game_info(
-        &self,
-        app_id: &str,
-    ) -> ResultWithError<Option<LegendaryInstalledGameResponse>> {
-        match self.get_installed_apps().await {
-            Ok(apps) => {
-                for app in apps {
-                    if app.app_name == app_id {
-                        return Ok(Some(app));
-                    }
-                }
-            }
-            Err(e) => log::error!("Failed to get installed apps: {}", e),
-        }
-        Ok(None)
     }
 
     /// Move an app to another drive
